@@ -1,0 +1,1754 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  MOTCO Notification Service — AWS Lambda serverless architecture.
+  Replaces legacy on-premise Express.js service with SNS/SQS fan-out,
+  DynamoDB persistence, and automatic retry with dead letter handling.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment
+
+  LambdaCodeBucket:
+    Type: String
+    Description: S3 bucket containing Lambda deployment packages
+
+  LambdaCodePrefix:
+    Type: String
+    Default: motco-notification-service
+    Description: S3 key prefix for Lambda deployment packages
+
+Resources:
+
+  # ═══════════════════════════════════════════════════════════════════
+  # DYNAMODB TABLES
+  # Replaces in-memory event store with persistent, scalable storage
+  # ═══════════════════════════════════════════════════════════════════
+
+  EventsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'motco-events-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: eventId
+          AttributeType: S
+        - AttributeName: type
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+        - AttributeName: tcn
+          AttributeType: S
+      KeySchema:
+        - AttributeName: eventId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: type-createdAt-index
+          KeySchema:
+            - AttributeName: type
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: tcn-index
+          KeySchema:
+            - AttributeName: tcn
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      Tags:
+        - Key: Service
+          Value: motco-notification-service
+        - Key: Environment
+          Value: !Ref Environment
+
+  SubscribersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'motco-subscribers-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: subscriberId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: subscriberId
+          KeyType: HASH
+      Tags:
+        - Key: Service
+          Value: motco-notification-service
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ═══════════════════════════════════════════════════════════════════
+  # SNS TOPICS
+  # One topic per notification type for event fan-out
+  # Replaces hardcoded subscriber lists with pub/sub pattern
+  # ═══════════════════════════════════════════════════════════════════
+
+  ManifestReadyTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'motco-MANIFEST_READY-${Environment}'
+      Tags:
+        - Key: Service
+          Value: motco-notification-service
+        - Key: NotificationType
+          Value: MANIFEST_READY
+
+  ShipmentDepartedTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'motco-SHIPMENT_DEPARTED-${Environment}'
+      Tags:
+        - Key: Service
+          Value: motco-notification-service
+        - Key: NotificationType
+          Value: SHIPMENT_DEPARTED
+
+  ShipmentDelayedTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'motco-SHIPMENT_DELAYED-${Environment}'
+      Tags:
+        - Key: Service
+          Value: motco-notification-service
+        - Key: NotificationType
+          Value: SHIPMENT_DELAYED
+
+  RfidScanEventTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'motco-RFID_SCAN_EVENT-${Environment}'
+      Tags:
+        - Key: Service
+          Value: motco-notification-service
+        - Key: NotificationType
+          Value: RFID_SCAN_EVENT
+
+  SustainmentRequestTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'motco-SUSTAINMENT_REQUEST-${Environment}'
+      Tags:
+        - Key: Service
+          Value: motco-notification-service
+        - Key: NotificationType
+          Value: SUSTAINMENT_REQUEST
+
+  DiversionAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'motco-DIVERSION_ALERT-${Environment}'
+      Tags:
+        - Key: Service
+          Value: motco-notification-service
+        - Key: NotificationType
+          Value: DIVERSION_ALERT
+
+  # ═══════════════════════════════════════════════════════════════════
+  # SQS QUEUES — DEAD LETTER QUEUES
+  # One DLQ per subscriber for permanently failed messages
+  # ═══════════════════════════════════════════════════════════════════
+
+  GatesDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-GATES-dlq-${Environment}'
+      MessageRetentionPeriod: 1209600  # 14 days
+
+  SmsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-SMS-dlq-${Environment}'
+      MessageRetentionPeriod: 1209600
+
+  GtnDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-GTN-dlq-${Environment}'
+      MessageRetentionPeriod: 1209600
+
+  DttsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-DTTS-dlq-${Environment}'
+      MessageRetentionPeriod: 1209600
+
+  IcodesDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-ICODES-dlq-${Environment}'
+      MessageRetentionPeriod: 1209600
+
+  RfItvDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-RF_ITV-dlq-${Environment}'
+      MessageRetentionPeriod: 1209600
+
+  CmosDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-CMOS-dlq-${Environment}'
+      MessageRetentionPeriod: 1209600
+
+  PlanningSystemsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-PLANNING_SYSTEMS-dlq-${Environment}'
+      MessageRetentionPeriod: 1209600
+
+  # ═══════════════════════════════════════════════════════════════════
+  # SQS QUEUES — SUBSCRIBER QUEUES
+  # One queue per downstream system with retry policy and DLQ
+  # Visibility timeout: 60s, Message retention: 14 days, maxReceiveCount: 3
+  # ═══════════════════════════════════════════════════════════════════
+
+  GatesQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-GATES-${Environment}'
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 1209600  # 14 days
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt GatesDLQ.Arn
+        maxReceiveCount: 3
+
+  SmsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-SMS-${Environment}'
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 1209600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SmsDLQ.Arn
+        maxReceiveCount: 3
+
+  GtnQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-GTN-${Environment}'
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 1209600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt GtnDLQ.Arn
+        maxReceiveCount: 3
+
+  DttsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-DTTS-${Environment}'
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 1209600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DttsDLQ.Arn
+        maxReceiveCount: 3
+
+  IcodesQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-ICODES-${Environment}'
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 1209600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt IcodesDLQ.Arn
+        maxReceiveCount: 3
+
+  RfItvQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-RF_ITV-${Environment}'
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 1209600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt RfItvDLQ.Arn
+        maxReceiveCount: 3
+
+  CmosQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-CMOS-${Environment}'
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 1209600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt CmosDLQ.Arn
+        maxReceiveCount: 3
+
+  PlanningSystemsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'motco-PLANNING_SYSTEMS-${Environment}'
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 1209600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt PlanningSystemsDLQ.Arn
+        maxReceiveCount: 3
+
+  # ═══════════════════════════════════════════════════════════════════
+  # SQS QUEUE POLICIES
+  # Allow SNS topics to send messages to subscriber queues
+  # ═══════════════════════════════════════════════════════════════════
+
+  GatesQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref GatesQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt GatesQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  - !Ref ManifestReadyTopic
+                  - !Ref DiversionAlertTopic
+
+  SmsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref SmsQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt SmsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  - !Ref ManifestReadyTopic
+                  - !Ref ShipmentDepartedTopic
+                  - !Ref ShipmentDelayedTopic
+                  - !Ref DiversionAlertTopic
+
+  GtnQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref GtnQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt GtnQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  - !Ref ShipmentDepartedTopic
+                  - !Ref RfidScanEventTopic
+                  - !Ref DiversionAlertTopic
+
+  DttsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref DttsQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt DttsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  - !Ref ShipmentDepartedTopic
+                  - !Ref DiversionAlertTopic
+
+  IcodesQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref IcodesQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt IcodesQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  - !Ref ManifestReadyTopic
+
+  RfItvQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref RfItvQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt RfItvQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  - !Ref RfidScanEventTopic
+
+  CmosQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref CmosQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt CmosQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  - !Ref SustainmentRequestTopic
+
+  PlanningSystemsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref PlanningSystemsQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt PlanningSystemsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  - !Ref ShipmentDelayedTopic
+                  - !Ref SustainmentRequestTopic
+                  - !Ref DiversionAlertTopic
+
+  # ═══════════════════════════════════════════════════════════════════
+  # SNS SUBSCRIPTIONS
+  # Wire each subscriber queue to the appropriate SNS topics
+  # Matches the legacy defaultSubscribers mapping from notificationTypes.js
+  # ═══════════════════════════════════════════════════════════════════
+
+  # MANIFEST_READY -> GATES, ICODES, SMS
+  ManifestReadyToGates:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref ManifestReadyTopic
+      Protocol: sqs
+      Endpoint: !GetAtt GatesQueue.Arn
+      RawMessageDelivery: false
+
+  ManifestReadyToIcodes:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref ManifestReadyTopic
+      Protocol: sqs
+      Endpoint: !GetAtt IcodesQueue.Arn
+      RawMessageDelivery: false
+
+  ManifestReadyToSms:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref ManifestReadyTopic
+      Protocol: sqs
+      Endpoint: !GetAtt SmsQueue.Arn
+      RawMessageDelivery: false
+
+  # SHIPMENT_DEPARTED -> DTTS, GTN, SMS
+  ShipmentDepartedToDtts:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref ShipmentDepartedTopic
+      Protocol: sqs
+      Endpoint: !GetAtt DttsQueue.Arn
+      RawMessageDelivery: false
+
+  ShipmentDepartedToGtn:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref ShipmentDepartedTopic
+      Protocol: sqs
+      Endpoint: !GetAtt GtnQueue.Arn
+      RawMessageDelivery: false
+
+  ShipmentDepartedToSms:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref ShipmentDepartedTopic
+      Protocol: sqs
+      Endpoint: !GetAtt SmsQueue.Arn
+      RawMessageDelivery: false
+
+  # SHIPMENT_DELAYED -> SMS, PLANNING_SYSTEMS
+  ShipmentDelayedToSms:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref ShipmentDelayedTopic
+      Protocol: sqs
+      Endpoint: !GetAtt SmsQueue.Arn
+      RawMessageDelivery: false
+
+  ShipmentDelayedToPlanningSystems:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref ShipmentDelayedTopic
+      Protocol: sqs
+      Endpoint: !GetAtt PlanningSystemsQueue.Arn
+      RawMessageDelivery: false
+
+  # RFID_SCAN_EVENT -> RF_ITV, GTN
+  RfidScanToRfItv:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref RfidScanEventTopic
+      Protocol: sqs
+      Endpoint: !GetAtt RfItvQueue.Arn
+      RawMessageDelivery: false
+
+  RfidScanToGtn:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref RfidScanEventTopic
+      Protocol: sqs
+      Endpoint: !GetAtt GtnQueue.Arn
+      RawMessageDelivery: false
+
+  # SUSTAINMENT_REQUEST -> CMOS, PLANNING_SYSTEMS
+  SustainmentRequestToCmos:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref SustainmentRequestTopic
+      Protocol: sqs
+      Endpoint: !GetAtt CmosQueue.Arn
+      RawMessageDelivery: false
+
+  SustainmentRequestToPlanningSystems:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref SustainmentRequestTopic
+      Protocol: sqs
+      Endpoint: !GetAtt PlanningSystemsQueue.Arn
+      RawMessageDelivery: false
+
+  # DIVERSION_ALERT -> GATES, SMS, GTN, PLANNING_SYSTEMS, DTTS
+  DiversionAlertToGates:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref DiversionAlertTopic
+      Protocol: sqs
+      Endpoint: !GetAtt GatesQueue.Arn
+      RawMessageDelivery: false
+
+  DiversionAlertToSms:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref DiversionAlertTopic
+      Protocol: sqs
+      Endpoint: !GetAtt SmsQueue.Arn
+      RawMessageDelivery: false
+
+  DiversionAlertToGtn:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref DiversionAlertTopic
+      Protocol: sqs
+      Endpoint: !GetAtt GtnQueue.Arn
+      RawMessageDelivery: false
+
+  DiversionAlertToPlanningSystems:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref DiversionAlertTopic
+      Protocol: sqs
+      Endpoint: !GetAtt PlanningSystemsQueue.Arn
+      RawMessageDelivery: false
+
+  DiversionAlertToDtts:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref DiversionAlertTopic
+      Protocol: sqs
+      Endpoint: !GetAtt DttsQueue.Arn
+      RawMessageDelivery: false
+
+  # ═══════════════════════════════════════════════════════════════════
+  # IAM ROLES
+  # Least-privilege roles for each Lambda function
+  # ═══════════════════════════════════════════════════════════════════
+
+  EventIngestionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'motco-event-ingestion-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: EventIngestionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                Resource: !GetAtt EventsTable.Arn
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource:
+                  - !Ref ManifestReadyTopic
+                  - !Ref ShipmentDepartedTopic
+                  - !Ref ShipmentDelayedTopic
+                  - !Ref RfidScanEventTopic
+                  - !Ref SustainmentRequestTopic
+                  - !Ref DiversionAlertTopic
+
+  EventQueryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'motco-event-query-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: EventQueryPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource:
+                  - !GetAtt EventsTable.Arn
+                  - !Sub '${EventsTable.Arn}/index/*'
+
+  EventRetryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'motco-event-retry-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: EventRetryPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt EventsTable.Arn
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource:
+                  - !Ref ManifestReadyTopic
+                  - !Ref ShipmentDepartedTopic
+                  - !Ref ShipmentDelayedTopic
+                  - !Ref RfidScanEventTopic
+                  - !Ref SustainmentRequestTopic
+                  - !Ref DiversionAlertTopic
+
+  SubscriberManagementRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'motco-subscriber-mgmt-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SubscriberManagementPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Scan
+                Resource: !GetAtt SubscribersTable.Arn
+
+  DeliveryProcessorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'motco-delivery-processor-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DeliveryProcessorPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource:
+                  - !GetAtt GatesQueue.Arn
+                  - !GetAtt SmsQueue.Arn
+                  - !GetAtt GtnQueue.Arn
+                  - !GetAtt DttsQueue.Arn
+                  - !GetAtt IcodesQueue.Arn
+                  - !GetAtt RfItvQueue.Arn
+                  - !GetAtt CmosQueue.Arn
+                  - !GetAtt PlanningSystemsQueue.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt EventsTable.Arn
+
+  DlqProcessorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'motco-dlq-processor-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DlqProcessorPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource:
+                  - !GetAtt GatesDLQ.Arn
+                  - !GetAtt SmsDLQ.Arn
+                  - !GetAtt GtnDLQ.Arn
+                  - !GetAtt DttsDLQ.Arn
+                  - !GetAtt IcodesDLQ.Arn
+                  - !GetAtt RfItvDLQ.Arn
+                  - !GetAtt CmosDLQ.Arn
+                  - !GetAtt PlanningSystemsDLQ.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt EventsTable.Arn
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+
+  HealthCheckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'motco-health-check-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: HealthCheckPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:DescribeTable
+                Resource:
+                  - !GetAtt EventsTable.Arn
+                  - !GetAtt SubscribersTable.Arn
+
+  # ═══════════════════════════════════════════════════════════════════
+  # LAMBDA FUNCTIONS
+  # Individual functions for each responsibility
+  # ═══════════════════════════════════════════════════════════════════
+
+  EventIngestionFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-eventIngestion-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/eventIngestion.handler
+      Role: !GetAtt EventIngestionRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SNS_TOPIC_ARN_PREFIX: !Sub 'arn:aws:sns:${AWS::Region}:${AWS::AccountId}:motco'
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/eventIngestion.zip'
+      Tags:
+        - Key: Service
+          Value: motco-notification-service
+
+  EventQueryFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-eventQuery-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/eventQuery.handler
+      Role: !GetAtt EventQueryRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/eventQuery.zip'
+      Tags:
+        - Key: Service
+          Value: motco-notification-service
+
+  EventRetryFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-eventRetry-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/eventRetry.handler
+      Role: !GetAtt EventRetryRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SNS_TOPIC_ARN_PREFIX: !Sub 'arn:aws:sns:${AWS::Region}:${AWS::AccountId}:motco'
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/eventRetry.zip'
+      Tags:
+        - Key: Service
+          Value: motco-notification-service
+
+  SubscriberManagementFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-subscriberManagement-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/subscriberManagement.handler
+      Role: !GetAtt SubscriberManagementRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          SUBSCRIBERS_TABLE: !Ref SubscribersTable
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/subscriberManagement.zip'
+      Tags:
+        - Key: Service
+          Value: motco-notification-service
+
+  HealthCheckFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-healthCheck-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/healthCheck.handler
+      Role: !GetAtt HealthCheckRole.Arn
+      Timeout: 10
+      MemorySize: 128
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBERS_TABLE: !Ref SubscribersTable
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/healthCheck.zip'
+      Tags:
+        - Key: Service
+          Value: motco-notification-service
+
+  # Delivery Processor — one function per subscriber system
+  # Each is triggered by its dedicated SQS queue
+
+  GatesDeliveryProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-delivery-GATES-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/deliveryProcessor.handler
+      Role: !GetAtt DeliveryProcessorRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: GATES
+          SUBSCRIBER_ENDPOINTS: '{"GATES":{"name":"Global Air Transportation Execution System","endpoint":"http://gates.mil.example/ingest","timeout":5000}}'
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/deliveryProcessor.zip'
+
+  SmsDeliveryProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-delivery-SMS-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/deliveryProcessor.handler
+      Role: !GetAtt DeliveryProcessorRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: SMS
+          SUBSCRIBER_ENDPOINTS: '{"SMS":{"name":"Single Mobility System","endpoint":"http://sms.mil.example/ingest","timeout":5000}}'
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/deliveryProcessor.zip'
+
+  GtnDeliveryProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-delivery-GTN-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/deliveryProcessor.handler
+      Role: !GetAtt DeliveryProcessorRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: GTN
+          SUBSCRIBER_ENDPOINTS: '{"GTN":{"name":"Global Transportation Network","endpoint":"http://gtn.mil.example/ingest","timeout":5000}}'
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/deliveryProcessor.zip'
+
+  DttsDeliveryProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-delivery-DTTS-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/deliveryProcessor.handler
+      Role: !GetAtt DeliveryProcessorRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: DTTS
+          SUBSCRIBER_ENDPOINTS: '{"DTTS":{"name":"Defense Transportation Tracking System","endpoint":"http://dtts.mil.example/ingest","timeout":5000}}'
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/deliveryProcessor.zip'
+
+  IcodesDeliveryProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-delivery-ICODES-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/deliveryProcessor.handler
+      Role: !GetAtt DeliveryProcessorRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: ICODES
+          SUBSCRIBER_ENDPOINTS: '{"ICODES":{"name":"Integrated Computerized Deployment System","endpoint":"http://icodes.mil.example/ingest","timeout":5000}}'
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/deliveryProcessor.zip'
+
+  RfItvDeliveryProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-delivery-RF_ITV-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/deliveryProcessor.handler
+      Role: !GetAtt DeliveryProcessorRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: RF_ITV
+          SUBSCRIBER_ENDPOINTS: '{"RF_ITV":{"name":"Radio Frequency In-Transit Visibility System","endpoint":"http://rfitv.mil.example/ingest","timeout":5000}}'
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/deliveryProcessor.zip'
+
+  CmosDeliveryProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-delivery-CMOS-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/deliveryProcessor.handler
+      Role: !GetAtt DeliveryProcessorRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: CMOS
+          SUBSCRIBER_ENDPOINTS: '{"CMOS":{"name":"Cargo Movement Operations System","endpoint":"http://cmos.mil.example/ingest","timeout":5000}}'
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/deliveryProcessor.zip'
+
+  PlanningSystemsDeliveryProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-delivery-PLANNING_SYSTEMS-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/deliveryProcessor.handler
+      Role: !GetAtt DeliveryProcessorRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: PLANNING_SYSTEMS
+          SUBSCRIBER_ENDPOINTS: '{"PLANNING_SYSTEMS":{"name":"Theater Planning Systems","endpoint":"http://planning.mil.example/ingest","timeout":5000}}'
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/deliveryProcessor.zip'
+
+  # DLQ Processors — one function per subscriber DLQ
+
+  GatesDlqProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-dlq-GATES-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/dlqProcessor.handler
+      Role: !GetAtt DlqProcessorRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: GATES
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/dlqProcessor.zip'
+
+  SmsDlqProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-dlq-SMS-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/dlqProcessor.handler
+      Role: !GetAtt DlqProcessorRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: SMS
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/dlqProcessor.zip'
+
+  GtnDlqProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-dlq-GTN-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/dlqProcessor.handler
+      Role: !GetAtt DlqProcessorRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: GTN
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/dlqProcessor.zip'
+
+  DttsDlqProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-dlq-DTTS-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/dlqProcessor.handler
+      Role: !GetAtt DlqProcessorRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: DTTS
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/dlqProcessor.zip'
+
+  IcodesDlqProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-dlq-ICODES-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/dlqProcessor.handler
+      Role: !GetAtt DlqProcessorRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: ICODES
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/dlqProcessor.zip'
+
+  RfItvDlqProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-dlq-RF_ITV-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/dlqProcessor.handler
+      Role: !GetAtt DlqProcessorRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: RF_ITV
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/dlqProcessor.zip'
+
+  CmosDlqProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-dlq-CMOS-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/dlqProcessor.handler
+      Role: !GetAtt DlqProcessorRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: CMOS
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/dlqProcessor.zip'
+
+  PlanningSystemsDlqProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'motco-dlq-PLANNING_SYSTEMS-${Environment}'
+      Runtime: nodejs18.x
+      Handler: src/functions/dlqProcessor.handler
+      Role: !GetAtt DlqProcessorRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIBER_ID: PLANNING_SYSTEMS
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Sub '${LambdaCodePrefix}/dlqProcessor.zip'
+
+  # ═══════════════════════════════════════════════════════════════════
+  # SQS -> LAMBDA EVENT SOURCE MAPPINGS
+  # Wire subscriber queues to delivery processor functions
+  # ═══════════════════════════════════════════════════════════════════
+
+  GatesEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt GatesQueue.Arn
+      FunctionName: !Ref GatesDeliveryProcessor
+      BatchSize: 1
+      Enabled: true
+
+  SmsEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt SmsQueue.Arn
+      FunctionName: !Ref SmsDeliveryProcessor
+      BatchSize: 1
+      Enabled: true
+
+  GtnEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt GtnQueue.Arn
+      FunctionName: !Ref GtnDeliveryProcessor
+      BatchSize: 1
+      Enabled: true
+
+  DttsEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt DttsQueue.Arn
+      FunctionName: !Ref DttsDeliveryProcessor
+      BatchSize: 1
+      Enabled: true
+
+  IcodesEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt IcodesQueue.Arn
+      FunctionName: !Ref IcodesDeliveryProcessor
+      BatchSize: 1
+      Enabled: true
+
+  RfItvEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt RfItvQueue.Arn
+      FunctionName: !Ref RfItvDeliveryProcessor
+      BatchSize: 1
+      Enabled: true
+
+  CmosEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt CmosQueue.Arn
+      FunctionName: !Ref CmosDeliveryProcessor
+      BatchSize: 1
+      Enabled: true
+
+  PlanningSystemsEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt PlanningSystemsQueue.Arn
+      FunctionName: !Ref PlanningSystemsDeliveryProcessor
+      BatchSize: 1
+      Enabled: true
+
+  # DLQ -> Lambda event source mappings
+
+  GatesDlqEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt GatesDLQ.Arn
+      FunctionName: !Ref GatesDlqProcessor
+      BatchSize: 1
+      Enabled: true
+
+  SmsDlqEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt SmsDLQ.Arn
+      FunctionName: !Ref SmsDlqProcessor
+      BatchSize: 1
+      Enabled: true
+
+  GtnDlqEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt GtnDLQ.Arn
+      FunctionName: !Ref GtnDlqProcessor
+      BatchSize: 1
+      Enabled: true
+
+  DttsDlqEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt DttsDLQ.Arn
+      FunctionName: !Ref DttsDlqProcessor
+      BatchSize: 1
+      Enabled: true
+
+  IcodesDlqEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt IcodesDLQ.Arn
+      FunctionName: !Ref IcodesDlqProcessor
+      BatchSize: 1
+      Enabled: true
+
+  RfItvDlqEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt RfItvDLQ.Arn
+      FunctionName: !Ref RfItvDlqProcessor
+      BatchSize: 1
+      Enabled: true
+
+  CmosDlqEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt CmosDLQ.Arn
+      FunctionName: !Ref CmosDlqProcessor
+      BatchSize: 1
+      Enabled: true
+
+  PlanningSystemsDlqEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt PlanningSystemsDLQ.Arn
+      FunctionName: !Ref PlanningSystemsDlqProcessor
+      BatchSize: 1
+      Enabled: true
+
+  # ═══════════════════════════════════════════════════════════════════
+  # API GATEWAY
+  # REST API replicating the legacy Express.js endpoints
+  # ═══════════════════════════════════════════════════════════════════
+
+  ApiGateway:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub 'motco-notification-api-${Environment}'
+      Description: MOTCO Notification Service API — serverless replacement for legacy on-premise service
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  # /api resource
+  ApiResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ParentId: !GetAtt ApiGateway.RootResourceId
+      PathPart: api
+
+  # /api/events resource
+  EventsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ParentId: !Ref ApiResource
+      PathPart: events
+
+  # /api/events/{id} resource
+  EventByIdResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ParentId: !Ref EventsResource
+      PathPart: '{id}'
+
+  # /api/events/{id}/retry resource
+  EventRetryResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ParentId: !Ref EventByIdResource
+      PathPart: retry
+
+  # /api/subscribe resource
+  SubscribeResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ParentId: !Ref ApiResource
+      PathPart: subscribe
+
+  # /api/subscribe/{subscriberId} resource
+  SubscriberByIdResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ParentId: !Ref SubscribeResource
+      PathPart: '{subscriberId}'
+
+  # /api/health resource
+  HealthResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ParentId: !Ref ApiResource
+      PathPart: health
+
+  # ── POST /api/events ──
+  PostEventsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref EventsResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${EventIngestionFunction.Arn}/invocations'
+
+  # ── GET /api/events ──
+  GetEventsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref EventsResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${EventQueryFunction.Arn}/invocations'
+
+  # ── GET /api/events/{id} ──
+  GetEventByIdMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref EventByIdResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${EventQueryFunction.Arn}/invocations'
+
+  # ── POST /api/events/{id}/retry ──
+  PostEventRetryMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref EventRetryResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${EventRetryFunction.Arn}/invocations'
+
+  # ── POST /api/subscribe ──
+  PostSubscribeMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref SubscribeResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${SubscriberManagementFunction.Arn}/invocations'
+
+  # ── GET /api/subscribe ──
+  GetSubscribersMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref SubscribeResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${SubscriberManagementFunction.Arn}/invocations'
+
+  # ── DELETE /api/subscribe/{subscriberId} ──
+  DeleteSubscriberMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref SubscriberByIdResource
+      HttpMethod: DELETE
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${SubscriberManagementFunction.Arn}/invocations'
+
+  # ── GET /api/health ──
+  GetHealthMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref HealthResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${HealthCheckFunction.Arn}/invocations'
+
+  # ── API Gateway Lambda Permissions ──
+  EventIngestionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref EventIngestionFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiGateway}/*'
+
+  EventQueryPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref EventQueryFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiGateway}/*'
+
+  EventRetryPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref EventRetryFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiGateway}/*'
+
+  SubscriberManagementPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SubscriberManagementFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiGateway}/*'
+
+  HealthCheckPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref HealthCheckFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiGateway}/*'
+
+  # ── API Gateway Deployment ──
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - PostEventsMethod
+      - GetEventsMethod
+      - GetEventByIdMethod
+      - PostEventRetryMethod
+      - PostSubscribeMethod
+      - GetSubscribersMethod
+      - DeleteSubscriberMethod
+      - GetHealthMethod
+    Properties:
+      RestApiId: !Ref ApiGateway
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref ApiGateway
+      DeploymentId: !Ref ApiDeployment
+      StageName: !Ref Environment
+      Description: !Sub 'MOTCO Notification Service - ${Environment}'
+
+  # ═══════════════════════════════════════════════════════════════════
+  # CLOUDWATCH ALARMS
+  # Alert on DLQ depth for each subscriber — no more silent failures
+  # ═══════════════════════════════════════════════════════════════════
+
+  GatesDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'motco-GATES-DLQ-depth-${Environment}'
+      AlarmDescription: Messages in GATES dead letter queue — delivery permanently failed
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt GatesDLQ.QueueName
+
+  SmsDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'motco-SMS-DLQ-depth-${Environment}'
+      AlarmDescription: Messages in SMS dead letter queue — delivery permanently failed
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt SmsDLQ.QueueName
+
+  GtnDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'motco-GTN-DLQ-depth-${Environment}'
+      AlarmDescription: Messages in GTN dead letter queue — delivery permanently failed
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt GtnDLQ.QueueName
+
+  DttsDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'motco-DTTS-DLQ-depth-${Environment}'
+      AlarmDescription: Messages in DTTS dead letter queue — delivery permanently failed
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DttsDLQ.QueueName
+
+  IcodesDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'motco-ICODES-DLQ-depth-${Environment}'
+      AlarmDescription: Messages in ICODES dead letter queue — delivery permanently failed
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt IcodesDLQ.QueueName
+
+  RfItvDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'motco-RF_ITV-DLQ-depth-${Environment}'
+      AlarmDescription: Messages in RF_ITV dead letter queue — delivery permanently failed
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt RfItvDLQ.QueueName
+
+  CmosDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'motco-CMOS-DLQ-depth-${Environment}'
+      AlarmDescription: Messages in CMOS dead letter queue — delivery permanently failed
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt CmosDLQ.QueueName
+
+  PlanningSystemsDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'motco-PLANNING_SYSTEMS-DLQ-depth-${Environment}'
+      AlarmDescription: Messages in PLANNING_SYSTEMS dead letter queue — delivery permanently failed
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt PlanningSystemsDLQ.QueueName
+
+# ═══════════════════════════════════════════════════════════════════
+# OUTPUTS
+# ═══════════════════════════════════════════════════════════════════
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub 'https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/${Environment}'
+
+  EventsTableName:
+    Description: DynamoDB events table name
+    Value: !Ref EventsTable
+
+  SubscribersTableName:
+    Description: DynamoDB subscribers table name
+    Value: !Ref SubscribersTable
+
+  ManifestReadyTopicArn:
+    Description: SNS topic ARN for MANIFEST_READY events
+    Value: !Ref ManifestReadyTopic
+
+  ShipmentDepartedTopicArn:
+    Description: SNS topic ARN for SHIPMENT_DEPARTED events
+    Value: !Ref ShipmentDepartedTopic
+
+  ShipmentDelayedTopicArn:
+    Description: SNS topic ARN for SHIPMENT_DELAYED events
+    Value: !Ref ShipmentDelayedTopic
+
+  RfidScanEventTopicArn:
+    Description: SNS topic ARN for RFID_SCAN_EVENT events
+    Value: !Ref RfidScanEventTopic
+
+  SustainmentRequestTopicArn:
+    Description: SNS topic ARN for SUSTAINMENT_REQUEST events
+    Value: !Ref SustainmentRequestTopic
+
+  DiversionAlertTopicArn:
+    Description: SNS topic ARN for DIVERSION_ALERT events
+    Value: !Ref DiversionAlertTopic
