@@ -3,8 +3,6 @@
  * Tests: POST /api/events
  */
 
-const { v4: uuidv4 } = require('uuid');
-
 // Mock AWS SDK modules before requiring the handler
 jest.mock('@aws-sdk/client-dynamodb', () => ({
   DynamoDBClient: jest.fn().mockImplementation(() => ({})),
