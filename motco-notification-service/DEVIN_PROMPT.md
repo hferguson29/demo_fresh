@@ -1,8 +1,5 @@
 # Devin Prompt — MOTCO Notification Service Migration
 
-Use this as your prompt to Devin during the live demo. Copy/paste the entire
-block below into the Devin chat after pointing it at the GitHub repo.
-
 ---
 
 ## THE PROMPT
@@ -68,60 +65,3 @@ independently.
 
 ---
 
-## WHAT TO NARRATE DURING THE DEMO
-
-As Devin works, call out these moments to the interviewers:
-
-1. **When Devin reads the codebase**: "Watch how Devin analyzes the existing code
-   and maps every endpoint, every notification type, and every subscriber
-   relationship before writing anything."
-
-2. **When Devin creates the plan**: "This plan is editable — in a real engagement,
-   your engineers would review this before Devin executes. Notice how it maps
-   each legacy problem to a specific AWS service."
-
-3. **When Devin creates SNS topics**: "This is the key architectural shift — from
-   synchronous point-to-point HTTP calls to pub/sub fan-out. Adding a new
-   consumer system no longer requires code changes."
-
-4. **When Devin creates SQS queues with DLQ**: "This is what we don't have today.
-   If GATES is temporarily down, the message waits in the queue and retries
-   automatically. After 3 failures, it goes to a dead letter queue and triggers
-   a CloudWatch alarm. At 0200 in a contested environment, that alarm is the
-   difference between noticing a failure in minutes versus hours."
-
-5. **When Devin creates DynamoDB table**: "Events are now persistent. Server
-   restart, Lambda cold start — doesn't matter. The data survives. And with
-   global tables, this data can replicate to an edge region for DDIL operations."
-
-6. **When Devin writes CloudFormation**: "This is infrastructure-as-code.
-   The entire architecture is version-controlled, repeatable, and auditable.
-   You can deploy this to a new region in minutes, or to an edge environment
-   via AWS Outposts."
-
-7. **When Devin writes tests**: "Every function has tests that verify behavior
-   parity with the legacy system. Your engineers can review the tests to confirm
-   that the migration doesn't change any business logic."
-
----
-
-## BACKUP PLAN
-
-If the live demo hits technical issues (network, Devin latency, etc.):
-
-1. Pre-run Devin on this exact prompt before the interview
-2. Save the completed session
-3. During the demo, you can show the pre-completed session and walk through
-   Devin's output, pointing out the architectural decisions it made
-4. Frame it as: "Let me show you what Devin produced when I gave it this
-   exact prompt earlier today" — still demonstrates the capability
-
----
-
-## DEMO TIMING (15 minutes)
-
-- 0:00-2:00 — Show the legacy repo, briefly walk through the problems
-- 2:00-3:00 — Paste the prompt into Devin
-- 3:00-10:00 — Narrate as Devin works (plan → SNS/SQS → Lambda → DynamoDB → tests → CloudFormation)
-- 10:00-13:00 — Walk through key outputs (focus on CloudFormation and test coverage)
-- 13:00-15:00 — Summarize what Devin built vs. what a human engineer would spend a week doing
